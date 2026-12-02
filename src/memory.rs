@@ -437,16 +437,7 @@ impl Memory {
     /// first touched entry when the write began past the timbre-choice
     /// bytes, and the rhythm part, which has no timbre temp.
     fn reload_touched_timbres(&mut self, off: usize, len: usize) {
-        // The entry arithmetic truncates toward zero as the engine's does,
-        // which is what makes a zero-length write at an entry's start
-        // still count that entry as touched.
-        let first = (off / PATCH_TEMP) as isize;
-        let last = (off as isize + len as isize - 1) / PATCH_TEMP as isize;
-        for part in first..=last.min(8) {
-            let part = part as usize;
-            if part == 8 || (part as isize == first && off % PATCH_TEMP > 2) {
-                continue;
-            }
+        for part in timbre_resetting_parts(off, len) {
             let at = part * PATCH_TEMP;
             let timbre =
                 usize::from(self.patch_temp[at]) * 64 + usize::from(self.patch_temp[at + 1]);
@@ -504,6 +495,23 @@ impl Memory {
         }
         touched
     }
+}
+
+/// The melodic parts a patch temp write of `len` bytes at region offset
+/// `off` resets the timbre of: every touched part, except the first when
+/// the write began past its timbre-choice bytes (group, number, key
+/// shift), and the rhythm part, which has no timbre temp. The memory
+/// reloads their timbre temps; the engine silences them.
+// A write from part 1's fine tune on into part 2 resets part 2 alone.
+pub(crate) fn timbre_resetting_parts(off: usize, len: usize) -> impl Iterator<Item = usize> {
+    // The entry arithmetic truncates toward zero as the engine's does,
+    // which is what makes a zero-length write at an entry's start still
+    // count that entry as touched.
+    let first = (off / PATCH_TEMP) as isize;
+    let last = (off as isize + len as isize - 1) / PATCH_TEMP as isize;
+    (first..=last.min(8))
+        .filter(move |&part| part != 8 && !(part == first && off % PATCH_TEMP > 2))
+        .map(|part| part as usize)
 }
 
 /// A patch as power-on writes it: a timbre choice and the documented

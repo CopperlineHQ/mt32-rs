@@ -1216,6 +1216,70 @@ fn a_flat_step_from_silence_keeps_the_firmware_quirk() {
     println!("  {at} frames identical through the flat step");
 }
 
+/// A patch temp write that reaches a part's timbre choice -- group,
+/// number or key shift -- reloads the part's timbre, and the firmware
+/// silences the part first: the pedal lets go and every voice starts its
+/// decay. The voices read their parameters live and the new timbre is
+/// copied in only afterwards, so the decay runs on the timbre they were
+/// playing. A write that starts past those bytes leaves the part ringing.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_patch_temp_write_choosing_a_timbre_silences_the_part() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+    let play = |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, msg: u32| {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    };
+    let write =
+        |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, addr: u32, data: &[u8]| {
+            let msg = mt32_rs::sysex::dt1(addr, data);
+            oracle.play_sysex(&msg);
+            ours.play_sysex(&msg);
+        };
+
+    // The pedal down and a chord on part 1's piano.
+    play(&mut oracle, &mut ours, 0x007F_40B1);
+    for note in [0x3Cu32, 0x40, 0x43] {
+        play(&mut oracle, &mut ours, 0x0070_0091 | (note << 8));
+    }
+    assert_frames_match(&mut oracle, &mut ours, rate / 2, &mut at, "the chord held");
+
+    // Fine tune onward: no reload, the chord rings on.
+    write(&mut oracle, &mut ours, 0x03_0003, &[60]);
+    assert_frames_match(&mut oracle, &mut ours, rate / 4, &mut at, "fine tune moved");
+
+    // Group and number name another timbre: the chord decays on its own.
+    write(&mut oracle, &mut ours, 0x03_0000, &[1, 0x10]);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        2 * rate,
+        &mut at,
+        "the chord silenced by a timbre choice",
+    );
+
+    // A note on the new timbre, then key shift alone: a reload all the same.
+    play(&mut oracle, &mut ours, 0x0070_3C91);
+    assert_frames_match(&mut oracle, &mut ours, rate / 2, &mut at, "the new timbre");
+    write(&mut oracle, &mut ours, 0x03_0002, &[30]);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        2 * rate,
+        &mut at,
+        "the note silenced by a key shift",
+    );
+
+    assert_eq!(ours.rendered_sample_count(), at as u32);
+    println!("  {at} frames identical through the timbre reloads");
+}
+
 extern "C" {
     fn mt32_oracle_reverb_new(mode: c_int, mt32_compatible: c_int) -> *mut std::ffi::c_void;
     fn mt32_oracle_reverb_free(model: *mut std::ffi::c_void);

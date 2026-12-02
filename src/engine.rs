@@ -402,12 +402,18 @@ impl Engine {
     }
 
     fn process_sysex(&mut self, message: &[u8]) {
+        // Silencing reads the timbre the voices were playing; keep the
+        // temps as they stood.
+        let mut timbre_temps_before = [[0u8; crate::memory::TIMBRE]; RHYTHM_PART];
+        for (part, temp) in timbre_temps_before.iter_mut().enumerate() {
+            temp.copy_from_slice(self.memory.timbre_temp(part));
+        }
         let outcome = sysex::play(&mut self.memory, message);
         match outcome {
             sysex::Outcome::Written(touched) => {
                 self.display.midi_message_played(self.rendered_sample_count);
                 for touch in touched {
-                    self.apply_touch(touch);
+                    self.apply_touch(touch, &timbre_temps_before);
                 }
             }
             sysex::Outcome::DisplayControl(bytes) => {
@@ -431,13 +437,13 @@ impl Engine {
         }
     }
 
-    fn apply_touch(&mut self, touch: Touched) {
+    fn apply_touch(&mut self, touch: Touched, timbre_temps_before: &[[u8; crate::memory::TIMBRE]]) {
         match touch {
             Touched::Ram {
                 region,
                 offset,
                 len,
-            } => self.refresh_after_write(region, offset, len),
+            } => self.refresh_after_write(region, offset, len, timbre_temps_before),
             Touched::Display { offset, data } => {
                 let len = data.len().min(crate::display::LCD_TEXT_SIZE);
                 self.display.custom_message(&data[..len], offset);
@@ -451,7 +457,13 @@ impl Engine {
     /// silences the touched parts, so it must not run for a write that
     /// never reached those bytes. The other regions refresh coarsely,
     /// which over-refreshes but is idempotent.
-    fn refresh_after_write(&mut self, region: crate::memory::Region, offset: usize, len: usize) {
+    fn refresh_after_write(
+        &mut self,
+        region: crate::memory::Region,
+        offset: usize,
+        len: usize,
+        timbre_temps_before: &[[u8; crate::memory::TIMBRE]],
+    ) {
         use crate::memory::Region;
         match region {
             Region::System => {
@@ -475,6 +487,16 @@ impl Engine {
                 }
             }
             Region::PatchTemp => {
+                // The rest of the reference's resetTimbre, whose timbre
+                // copy the memory model has already made.
+                for part in crate::memory::timbre_resetting_parts(offset, len) {
+                    let reloaded = self.memory.timbre_temp(part).to_vec();
+                    self.memory
+                        .timbre_temp_mut(part)
+                        .copy_from_slice(&timbre_temps_before[part]);
+                    self.silence_for_timbre_reset(part);
+                    self.memory.timbre_temp_mut(part).copy_from_slice(&reloaded);
+                }
                 for part in 0..PART_COUNT {
                     if part == RHYTHM_PART {
                         let count = usize::from(self.layout.rhythm_settings_count);
@@ -763,6 +785,18 @@ impl Engine {
         }
     }
 
+    /// The reference's Part::resetTimbre less its timbre copy: the pedal
+    /// lets go and every voice of the part starts its decay. A program
+    /// change runs it, and so does a patch temp write reaching the
+    /// part's timbre group, number or key shift. The reference silences
+    /// before it copies the new timbre in, and a voice reads its
+    /// parameters live, so the decay runs on the timbre the voice was
+    /// playing: the part's timbre temp must still hold that one here.
+    fn silence_for_timbre_reset(&mut self, part: usize) {
+        self.parts[part].set_hold_pedal(false);
+        self.all_sound_off(part);
+    }
+
     fn set_program(&mut self, part: usize, patch_num: usize) {
         if part == RHYTHM_PART {
             return;
@@ -771,8 +805,7 @@ impl Engine {
         self.memory.patch_temp_mut(part)[..8].copy_from_slice(&new_patch);
         // resetTimbre: the pedal lets go, everything stops, and the bank
         // timbre is copied into the temp.
-        self.parts[part].set_hold_pedal(false);
-        self.all_sound_off(part);
+        self.silence_for_timbre_reset(part);
         let abs = self.parts[part].abs_timbre_num(&self.memory);
         let timbre: Vec<u8> = self.memory.bank_timbre(abs).to_vec();
         self.memory.timbre_temp_mut(part).copy_from_slice(&timbre);
