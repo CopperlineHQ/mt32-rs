@@ -393,10 +393,15 @@ impl Engine {
                 }
             }
             Some(Queued::Sysex(_)) => {
-                let Some(Queued::Sysex(frame)) = self.queue.pop_front() else {
+                // Played from the head and only then dropped, as the
+                // reference's queue does: a reset it carries still sees
+                // the queue holding something.
+                let Some(Queued::Sysex(frame)) = self.queue.front_mut() else {
                     unreachable!("the head was just a SysEx");
                 };
+                let frame = std::mem::take(frame);
                 self.process_sysex(&frame);
+                self.queue.pop_front();
             }
         }
     }
@@ -553,9 +558,13 @@ impl Engine {
                 self.parts[part].refresh(&self.memory);
             }
         }
-        // The reference re-evaluates its gate here: only a ringing
-        // reverb store keeps the machinery running.
-        self.activated = self.reverb.as_ref().is_some_and(Reverb::is_active);
+        // The reference re-evaluates its gate here (Synth::isActive):
+        // with every voice gone, only a non-empty MIDI queue -- which a
+        // reset arriving through it still heads -- or a ringing reverb
+        // store keeps the machinery running. It never switches it on.
+        if self.queue.is_empty() && !self.reverb.as_ref().is_some_and(Reverb::is_active) {
+            self.activated = false;
+        }
     }
 
     // ------------------------------------------------------------------

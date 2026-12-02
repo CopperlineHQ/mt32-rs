@@ -1280,6 +1280,67 @@ fn a_patch_temp_write_choosing_a_timbre_silences_the_part() {
     println!("  {at} frames identical through the timbre reloads");
 }
 
+/// A reset can wait in the queue behind a voice abort, with more messages
+/// queued behind it. When it plays, the reference asks whether anything is
+/// left to do, and a non-empty queue counts -- the reset itself is still at
+/// its head -- so the module runs on and plays the rest at once. Switching
+/// off there instead stalled the queue until the next message woke the
+/// module, and everything after it came late.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_reset_queued_behind_an_abort_keeps_the_module_running() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+    let play = |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, msg: u32| {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    };
+    let write =
+        |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, addr: u32, data: &[u8]| {
+            let msg = mt32_rs::sysex::dt1(addr, data);
+            oracle.play_sysex(&msg);
+            ours.play_sysex(&msg);
+        };
+
+    // Part 1 dry, so no reverb store is ringing when the reset plays.
+    write(&mut oracle, &mut ours, 0x03_0006, &[0]);
+    play(&mut oracle, &mut ours, 0x007F_3C91);
+    assert_frames_match(&mut oracle, &mut ours, rate / 4, &mut at, "the first note");
+
+    // The same key again aborts the first voice; the reset and a bend
+    // queue up behind the abort. One frame per render call, so a call
+    // ends right after the reset plays with the bend still waiting.
+    play(&mut oracle, &mut ours, 0x007F_3C91);
+    write(&mut oracle, &mut ours, 0x7F_0000, &[]);
+    play(&mut oracle, &mut ours, 0x0040_00E1);
+    for _ in 0..rate / 8 {
+        assert_frames_match(
+            &mut oracle,
+            &mut ours,
+            1,
+            &mut at,
+            "the reset behind the abort",
+        );
+    }
+
+    play(&mut oracle, &mut ours, 0x007F_4091);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        rate,
+        &mut at,
+        "a note after the reset",
+    );
+
+    assert_eq!(ours.rendered_sample_count(), at as u32);
+    println!("  {at} frames identical through the queued reset");
+}
+
 extern "C" {
     fn mt32_oracle_reverb_new(mode: c_int, mt32_compatible: c_int) -> *mut std::ffi::c_void;
     fn mt32_oracle_reverb_free(model: *mut std::ffi::c_void);
