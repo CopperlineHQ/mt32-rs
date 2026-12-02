@@ -1192,6 +1192,30 @@ fn all_notes_off_leaves_a_preset_drum_ringing() {
     println!("  {at} frames identical through All Notes Off");
 }
 
+/// An amp envelope step that starts from target zero and stays there:
+/// preset program 121 at C2. The firmware's search for a non-zero step
+/// flips the sign and aims at level one, reading the time table at index
+/// -1 (255 as a byte) and still ramping downward -- from zero, which
+/// jumps straight to the new target. An upward ramp creeps there instead.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_flat_step_from_silence_keeps_the_firmware_quirk() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+
+    for msg in [0x0000_78C1u32, 0x007F_2491] {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    }
+    assert_frames_match(&mut oracle, &mut ours, rate, &mut at, "the flat step");
+    println!("  {at} frames identical through the flat step");
+}
+
 extern "C" {
     fn mt32_oracle_reverb_new(mode: c_int, mt32_compatible: c_int) -> *mut std::ffi::c_void;
     fn mt32_oracle_reverb_free(model: *mut std::ffi::c_void);
