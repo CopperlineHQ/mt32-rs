@@ -1129,6 +1129,38 @@ fn a_crowded_scene_matches_the_reference_engine() {
     println!("  {at} frames identical through the crowd");
 }
 
+/// A ring-modulated pair whose slave envelope ends while the master
+/// sounds on: preset program 17's middle C. The reference deactivates the
+/// slave on the spot, which unpairs the master, so for the rest of that
+/// render chunk the master no longer steps the dead slave's envelopes --
+/// nor draws the pitch-timer jitter the slave's pitch envelope would have.
+/// An extra draw shifts every later partial's timer, so the sound parts
+/// from the reference a little after the slave dies.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_ring_slave_that_dies_mid_chunk_stops_at_once() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+
+    for msg in [0x0000_10C1u32, 0x007F_3C91] {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    }
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        3 * rate,
+        &mut at,
+        "the slave dying under a held master",
+    );
+    println!("  {at} frames identical past the slave's death");
+}
+
 extern "C" {
     fn mt32_oracle_reverb_new(mode: c_int, mt32_compatible: c_int) -> *mut std::ffi::c_void;
     fn mt32_oracle_reverb_free(model: *mut std::ffi::c_void);

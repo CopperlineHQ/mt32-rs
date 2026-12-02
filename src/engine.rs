@@ -1176,7 +1176,8 @@ impl Engine {
 
     /// One master partial's whole chunk, driving its slave if it has one:
     /// the reference's loop, deaths deferred to the end of the chunk where
-    /// their cascades cannot change what the loop reads.
+    /// their cascades cannot change what the loop reads. A dead slave
+    /// leaves the loop at once all the same, as the reference unpairs it.
     fn render_partial_chunk(&mut self, master: usize, left: &mut [i16], right: &mut [i16]) {
         self.partials[master].already_outputed = true;
         let part = self.partials[master].owner_part().unwrap_or(0);
@@ -1186,7 +1187,13 @@ impl Engine {
 
         for n in 0..left.len() {
             let live = self.live_values(part, drum);
-            let slave = self.partials[master].pair();
+            // The reference unpairs a dead slave at once
+            // (Partial::deactivate), so its envelopes stop here.
+            let slave = if slave_died {
+                None
+            } else {
+                self.partials[master].pair()
+            };
             if !self.partials[master].tva_playing()
                 || !self.partials[master].la32.is_active(Pair::Master)
             {
