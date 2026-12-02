@@ -1035,8 +1035,12 @@ impl Engine {
             if assign & 1 != 0 {
                 return false;
             }
+            // The target part and every part of lower priority. The
+            // rhythm part has the highest, so for a drum that is every
+            // part, rhythm last (the reference maps its 8 to -1).
+            let min_part = if part == RHYTHM_PART { -1 } else { part as i32 };
             loop {
-                if !self.abort_where_reserve_exceeded(part as i32, |e, p| {
+                if !self.abort_where_reserve_exceeded(min_part, |e, p| {
                     e.abort_first_poly_prefer_held(p)
                 }) {
                     break;

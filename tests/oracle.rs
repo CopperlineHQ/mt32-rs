@@ -1341,6 +1341,83 @@ fn a_reset_queued_behind_an_abort_keeps_the_module_running() {
     println!("  {at} frames identical through the queued reset");
 }
 
+/// A shower of drums onto a crowded chip, on every control ROM in the
+/// directory: a seven-note chord on part 4, then five drums at once. The
+/// later firmwares' allocator lets a drum past the rhythm reserve abort
+/// polys on every part over its own -- the rhythm part has the highest
+/// priority, so its walk covers all of them -- where the first
+/// generation's borrows by its own rules. Both must steal the same voices.
+#[test]
+#[ignore = "needs a ROM directory in MT32_RS_ROMS_ALL"]
+fn drums_steal_voices_as_each_generation_does() {
+    let Some(dir) = std::env::var_os("MT32_RS_ROMS_ALL") else {
+        panic!("MT32_RS_ROMS_ALL is not set");
+    };
+    let mut images = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .expect("the directory opens")
+        .flatten()
+    {
+        if let Ok(data) = std::fs::read(entry.path()) {
+            if let Some(info) = mt32_rs::rom::identify(&data) {
+                images.push((info, data));
+            }
+        }
+    }
+    let pcm_for = |family: mt32_rs::rom::Family| {
+        let want = if family == mt32_rs::rom::Family::Cm32l {
+            "pcm_cm32l"
+        } else {
+            "pcm_mt32"
+        };
+        images
+            .iter()
+            .find(|(info, _)| info.short_name == want)
+            .map(|(_, data)| data.clone())
+            .expect(want)
+    };
+    let mut checked = 0;
+    for (info, control) in &images {
+        let Some(family) = info.family else { continue };
+        let pcm = pcm_for(family);
+        let mut oracle = Oracle::open(control, &pcm).expect(info.short_name);
+        let mut ours = mt32_rs::engine::Engine::open(control, &pcm).expect(info.short_name);
+        let rate = mt32_rs::SAMPLE_RATE as usize;
+        let mut at = 0usize;
+        let play = |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, msg: u32| {
+            oracle.play_msg(msg);
+            ours.play_msg(msg);
+        };
+        for (note, velocity) in [
+            (0x5Bu32, 0x20u32),
+            (0x37, 0x13),
+            (0x15, 0x4C),
+            (0x47, 0x38),
+            (0x16, 0x46),
+            (0x2B, 0x0C),
+            (0x3F, 0x3F),
+        ] {
+            play(&mut oracle, &mut ours, 0x94 | note << 8 | velocity << 16);
+        }
+        let chord = format!("{}: the chord", info.short_name);
+        assert_frames_match(&mut oracle, &mut ours, rate / 10, &mut at, &chord);
+        for (key, velocity) in [
+            (0x43u32, 0x6Fu32),
+            (0x59, 0x39),
+            (0x4F, 0x7F),
+            (0x4B, 0x68),
+            (0x52, 0x2A),
+        ] {
+            play(&mut oracle, &mut ours, 0x99 | key << 8 | velocity << 16);
+        }
+        let drums = format!("{}: the drums stealing", info.short_name);
+        assert_frames_match(&mut oracle, &mut ours, 2 * rate, &mut at, &drums);
+        checked += 1;
+        println!("  {:<18} {at} frames identical", info.short_name);
+    }
+    assert!(checked > 0, "no control ROMs to check");
+}
+
 extern "C" {
     fn mt32_oracle_reverb_new(mode: c_int, mt32_compatible: c_int) -> *mut std::ffi::c_void;
     fn mt32_oracle_reverb_free(model: *mut std::ffi::c_void);
