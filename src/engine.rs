@@ -460,8 +460,10 @@ impl Engine {
     /// The refreshes a region write runs. The system area follows the
     /// firmware's offset windows exactly -- rebuilding the channel table
     /// silences the touched parts, so it must not run for a write that
-    /// never reached those bytes. The other regions refresh coarsely,
-    /// which over-refreshes but is idempotent.
+    /// never reached those bytes. The part regions refresh exactly the
+    /// parts the write touched, as the reference does: a refresh dirties
+    /// the part's caches, and a cache the reference leaves stale (a drum
+    /// after a memory timbre write) must stay stale here too.
     fn refresh_after_write(
         &mut self,
         region: crate::memory::Region,
@@ -502,7 +504,7 @@ impl Engine {
                     self.silence_for_timbre_reset(part);
                     self.memory.timbre_temp_mut(part).copy_from_slice(&reloaded);
                 }
-                for part in 0..PART_COUNT {
+                for part in touched_entries(offset, len, crate::memory::PATCH_TEMP, PART_COUNT) {
                     if part == RHYTHM_PART {
                         let count = usize::from(self.layout.rhythm_settings_count);
                         self.parts[part].refresh_rhythm(&self.memory, count);
@@ -516,7 +518,7 @@ impl Engine {
                 self.parts[RHYTHM_PART].refresh_rhythm(&self.memory, count);
             }
             Region::TimbreTemp => {
-                for part in 0..RHYTHM_PART {
+                for part in touched_entries(offset, len, crate::memory::TIMBRE, RHYTHM_PART) {
                     self.parts[part].refresh(&self.memory);
                 }
             }
@@ -527,10 +529,7 @@ impl Engine {
                 // (bank M is 128 to 191). Munt's indexing slip, kept for
                 // parity: no drum cache is dirtied, and a melodic part only
                 // when its patch names group A timbre n.
-                let first = offset / crate::memory::PADDED_TIMBRE;
-                let last =
-                    (offset as isize + len as isize - 1) / crate::memory::PADDED_TIMBRE as isize;
-                for timbre in first..=last.max(first as isize) as usize {
+                for timbre in touched_entries(offset, len, crate::memory::PADDED_TIMBRE, 64) {
                     for part in 0..RHYTHM_PART {
                         self.parts[part].refresh_timbre(&self.memory, timbre);
                     }
@@ -1333,6 +1332,22 @@ impl Engine {
             self.deactivate_partial(master);
         }
     }
+}
+
+/// The entries of `entry_size` bytes a write of `len` bytes at region
+/// offset `offset` touched, capped at `entries`: the reference's
+/// firstTouched..=lastTouched. A zero-length write at an entry's start
+/// touches nothing; at offset 0 the reference's unsigned arithmetic runs
+/// past the region, and entry 0 is taken here.
+fn touched_entries(
+    offset: usize,
+    len: usize,
+    entry_size: usize,
+    entries: usize,
+) -> std::ops::RangeInclusive<usize> {
+    let first = offset / entry_size;
+    let last = (offset as isize + len as isize - 1) / entry_size as isize;
+    first..=(last as usize).min(entries - 1)
 }
 
 /// Two distinct partials borrowed at once, by index.

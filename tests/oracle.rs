@@ -1470,6 +1470,70 @@ fn a_drum_keeps_its_cache_through_a_memory_timbre_write() {
     println!("  {at} frames identical through the timbre rewrite");
 }
 
+/// A patch temp or timbre temp write refreshes only the parts it touched,
+/// as the reference does. A refresh dirties a part's caches, so
+/// refreshing every part would rebuild the stale drum cache a memory
+/// timbre write leaves behind (see the test above) and sound the new
+/// timbre on the drum's next strike.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_part_write_refreshes_only_the_parts_it_touches() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+    let play = |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, msg: u32| {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    };
+    let write =
+        |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, addr: u32, data: &[u8]| {
+            let msg = mt32_rs::sysex::dt1(addr, data);
+            oracle.play_sysex(&msg);
+            ours.play_sysex(&msg);
+        };
+    let drum: Vec<u8> = ours.memory().bank_timbre(193).to_vec();
+    let piano: Vec<u8> = ours.memory().bank_timbre(0).to_vec();
+
+    // The drum on M06 under rhythm key C2, struck, then M06 rewritten:
+    // the drum's cache is left stale.
+    write(&mut oracle, &mut ours, 0x08_0A00, &drum);
+    write(&mut oracle, &mut ours, 0x03_0140, &[5]);
+    play(&mut oracle, &mut ours, 0x007F_2499);
+    assert_frames_match(&mut oracle, &mut ours, rate / 2, &mut at, "the drum");
+    write(&mut oracle, &mut ours, 0x08_0A00, &piano);
+
+    // Part 1 chooses a timbre, and part 2's timbre temp is rewritten:
+    // neither write touches the rhythm part, so its cache stays stale.
+    write(&mut oracle, &mut ours, 0x03_0000, &[1, 0x10]);
+    write(&mut oracle, &mut ours, 0x04_0176, &piano);
+    play(&mut oracle, &mut ours, 0x007F_2499);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        rate,
+        &mut at,
+        "the drum struck after writes to other parts",
+    );
+
+    // An empty write at the rhythm part's entry touches nothing either.
+    write(&mut oracle, &mut ours, 0x03_0100, &[]);
+    play(&mut oracle, &mut ours, 0x007F_2499);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        rate,
+        &mut at,
+        "the drum struck after an empty write",
+    );
+
+    assert_eq!(ours.rendered_sample_count(), at as u32);
+    println!("  {at} frames identical through the part writes");
+}
+
 extern "C" {
     fn mt32_oracle_reverb_new(mode: c_int, mt32_compatible: c_int) -> *mut std::ffi::c_void;
     fn mt32_oracle_reverb_free(model: *mut std::ffi::c_void);
