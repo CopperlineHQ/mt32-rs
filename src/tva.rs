@@ -403,30 +403,22 @@ impl Tva {
                         target_delta = -1;
                         new_target -= 1;
                         if new_target < 0 {
-                            // The firmware's own bug, kept: flipping the
-                            // sign here sends the lookup through index -1
-                            // and the direction the wrong way.
+                            // The firmware's own bug, kept: the flipped
+                            // delta is negated below all the same, so the
+                            // lookup reads index -1 (255 as a byte) and the
+                            // ramp descends.
                             target_delta = 1;
                             new_target = -new_target;
                         }
                     }
-                    if target_delta <= 0 {
-                        target_delta = -target_delta;
-                        new_increment =
-                            i32::from(tables.env_logarithmic_time[target_delta as u8 as usize])
-                                - env_time_setting;
-                        if new_increment <= 0 {
-                            new_increment = 1;
-                        }
-                        new_increment |= 0x80;
-                    } else {
-                        new_increment =
-                            i32::from(tables.env_logarithmic_time[target_delta as u8 as usize])
-                                - env_time_setting;
-                        if new_increment <= 0 {
-                            new_increment = 1;
-                        }
+                    target_delta = -target_delta;
+                    new_increment =
+                        i32::from(tables.env_logarithmic_time[target_delta as u8 as usize])
+                            - env_time_setting;
+                    if new_increment <= 0 {
+                        new_increment = 1;
                     }
+                    new_increment |= 0x80;
                 } else {
                     new_increment =
                         i32::from(tables.env_logarithmic_time[target_delta as u8 as usize])

@@ -66,6 +66,11 @@ impl Default for NiceOptions {
 #[derive(Debug, Clone, Copy)]
 pub struct StartArgs<'a> {
     pub cache: &'a PatchCache,
+    /// The parameters as they stand in memory now, read through the
+    /// cache's [`ParamSource`]. The envelopes start from these, not from
+    /// the snapshot: a cache is only rebuilt when dirtied, so after a
+    /// write that did not dirty it the two differ.
+    pub param: PartialParam<'a>,
     /// A rhythm note's panpot, or the part's.
     pub pan_setting: u8,
     pub key: u32,
@@ -316,9 +321,10 @@ impl Partial {
         let tva_host = tva_host_for(self, live);
         let tvp_host = tvp_host_for(self, waves, live);
         let tvf_host = tvf_host_for(self);
-        // At start the live parameters are exactly what the cache
-        // snapshotted a moment ago.
-        let live_param = PartialParam(&cache.src_partial);
+        // As the reference: the envelopes reset from the live parameters
+        // (its partialParam pointer), while pulse width and resonance come
+        // from the snapshot (its srcPartial copy).
+        let live_param = args.param;
         self.tva
             .reset(tables, &mut self.amp_ramp, live_param, &tva_host, quirks);
         self.tvp.reset(live_param, &tvp_host, quirks);
@@ -331,7 +337,7 @@ impl Partial {
             self.tvp.base_pitch(),
         );
 
-        let resonance = live_param.tvf_resonance() + 1;
+        let resonance = src.tvf_resonance() + 1;
         La32Setup {
             slave_side: self.is_ring_modulating_slave(),
             init_pair: (!self.is_ring_modulating_slave())
@@ -640,6 +646,7 @@ mod tests {
             quirks,
             StartArgs {
                 cache: &cache[0],
+                param: PartialParam(&partial_bytes),
                 pan_setting: 7,
                 key: 60,
                 velocity: 100,

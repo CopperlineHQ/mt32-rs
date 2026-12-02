@@ -1129,6 +1129,411 @@ fn a_crowded_scene_matches_the_reference_engine() {
     println!("  {at} frames identical through the crowd");
 }
 
+/// A ring-modulated pair whose slave envelope ends while the master
+/// sounds on: preset program 17's middle C. The reference deactivates the
+/// slave on the spot, which unpairs the master, so for the rest of that
+/// render chunk the master no longer steps the dead slave's envelopes --
+/// nor draws the pitch-timer jitter the slave's pitch envelope would have.
+/// An extra draw shifts every later partial's timer, so the sound parts
+/// from the reference a little after the slave dies.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_ring_slave_that_dies_mid_chunk_stops_at_once() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+
+    for msg in [0x0000_10C1u32, 0x007F_3C91] {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    }
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        3 * rate,
+        &mut at,
+        "the slave dying under a held master",
+    );
+    println!("  {at} frames identical past the slave's death");
+}
+
+/// All Notes Off on the rhythm channel while a tom rings: the firmware
+/// only releases notes that can sustain, and the preset tom cannot, so it
+/// keeps its own decay instead of dropping into release.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn all_notes_off_leaves_a_preset_drum_ringing() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+
+    // A low tom, full velocity, on the rhythm channel.
+    oracle.play_msg(0x007F_2999);
+    ours.play_msg(0x007F_2999);
+    assert_frames_match(&mut oracle, &mut ours, rate / 2, &mut at, "the tom struck");
+
+    oracle.play_msg(0x0000_7BB9);
+    ours.play_msg(0x0000_7BB9);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        2 * rate,
+        &mut at,
+        "the tom through All Notes Off",
+    );
+    println!("  {at} frames identical through All Notes Off");
+}
+
+/// An amp envelope step that starts from target zero and stays there:
+/// preset program 121 at C2. The firmware's search for a non-zero step
+/// flips the sign and aims at level one, reading the time table at index
+/// -1 (255 as a byte) and still ramping downward -- from zero, which
+/// jumps straight to the new target. An upward ramp creeps there instead.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_flat_step_from_silence_keeps_the_firmware_quirk() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+
+    for msg in [0x0000_78C1u32, 0x007F_2491] {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    }
+    assert_frames_match(&mut oracle, &mut ours, rate, &mut at, "the flat step");
+    println!("  {at} frames identical through the flat step");
+}
+
+/// A patch temp write that reaches a part's timbre choice -- group,
+/// number or key shift -- reloads the part's timbre, and the firmware
+/// silences the part first: the pedal lets go and every voice starts its
+/// decay. The voices read their parameters live and the new timbre is
+/// copied in only afterwards, so the decay runs on the timbre they were
+/// playing. A write that starts past those bytes leaves the part ringing.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_patch_temp_write_choosing_a_timbre_silences_the_part() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+    let play = |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, msg: u32| {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    };
+    let write =
+        |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, addr: u32, data: &[u8]| {
+            let msg = mt32_rs::sysex::dt1(addr, data);
+            oracle.play_sysex(&msg);
+            ours.play_sysex(&msg);
+        };
+
+    // The pedal down and a chord on part 1's piano.
+    play(&mut oracle, &mut ours, 0x007F_40B1);
+    for note in [0x3Cu32, 0x40, 0x43] {
+        play(&mut oracle, &mut ours, 0x0070_0091 | (note << 8));
+    }
+    assert_frames_match(&mut oracle, &mut ours, rate / 2, &mut at, "the chord held");
+
+    // Fine tune onward: no reload, the chord rings on.
+    write(&mut oracle, &mut ours, 0x03_0003, &[60]);
+    assert_frames_match(&mut oracle, &mut ours, rate / 4, &mut at, "fine tune moved");
+
+    // Group and number name another timbre: the chord decays on its own.
+    write(&mut oracle, &mut ours, 0x03_0000, &[1, 0x10]);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        2 * rate,
+        &mut at,
+        "the chord silenced by a timbre choice",
+    );
+
+    // A note on the new timbre, then key shift alone: a reload all the same.
+    play(&mut oracle, &mut ours, 0x0070_3C91);
+    assert_frames_match(&mut oracle, &mut ours, rate / 2, &mut at, "the new timbre");
+    write(&mut oracle, &mut ours, 0x03_0002, &[30]);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        2 * rate,
+        &mut at,
+        "the note silenced by a key shift",
+    );
+
+    assert_eq!(ours.rendered_sample_count(), at as u32);
+    println!("  {at} frames identical through the timbre reloads");
+}
+
+/// A reset can wait in the queue behind a voice abort, with more messages
+/// queued behind it. When it plays, the reference asks whether anything is
+/// left to do, and a non-empty queue counts -- the reset itself is still at
+/// its head -- so the module runs on and plays the rest at once. Switching
+/// off there instead stalled the queue until the next message woke the
+/// module, and everything after it came late.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_reset_queued_behind_an_abort_keeps_the_module_running() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+    let play = |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, msg: u32| {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    };
+    let write =
+        |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, addr: u32, data: &[u8]| {
+            let msg = mt32_rs::sysex::dt1(addr, data);
+            oracle.play_sysex(&msg);
+            ours.play_sysex(&msg);
+        };
+
+    // Part 1 dry, so no reverb store is ringing when the reset plays.
+    write(&mut oracle, &mut ours, 0x03_0006, &[0]);
+    play(&mut oracle, &mut ours, 0x007F_3C91);
+    assert_frames_match(&mut oracle, &mut ours, rate / 4, &mut at, "the first note");
+
+    // The same key again aborts the first voice; the reset and a bend
+    // queue up behind the abort. One frame per render call, so a call
+    // ends right after the reset plays with the bend still waiting.
+    play(&mut oracle, &mut ours, 0x007F_3C91);
+    write(&mut oracle, &mut ours, 0x7F_0000, &[]);
+    play(&mut oracle, &mut ours, 0x0040_00E1);
+    for _ in 0..rate / 8 {
+        assert_frames_match(
+            &mut oracle,
+            &mut ours,
+            1,
+            &mut at,
+            "the reset behind the abort",
+        );
+    }
+
+    play(&mut oracle, &mut ours, 0x007F_4091);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        rate,
+        &mut at,
+        "a note after the reset",
+    );
+
+    assert_eq!(ours.rendered_sample_count(), at as u32);
+    println!("  {at} frames identical through the queued reset");
+}
+
+/// A shower of drums onto a crowded chip, on every control ROM in the
+/// directory: a seven-note chord on part 4, then five drums at once. The
+/// later firmwares' allocator lets a drum past the rhythm reserve abort
+/// polys on every part over its own -- the rhythm part has the highest
+/// priority, so its walk covers all of them -- where the first
+/// generation's borrows by its own rules. Both must steal the same voices.
+#[test]
+#[ignore = "needs a ROM directory in MT32_RS_ROMS_ALL"]
+fn drums_steal_voices_as_each_generation_does() {
+    let Some(dir) = std::env::var_os("MT32_RS_ROMS_ALL") else {
+        panic!("MT32_RS_ROMS_ALL is not set");
+    };
+    let mut images = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .expect("the directory opens")
+        .flatten()
+    {
+        if let Ok(data) = std::fs::read(entry.path()) {
+            if let Some(info) = mt32_rs::rom::identify(&data) {
+                images.push((info, data));
+            }
+        }
+    }
+    let pcm_for = |family: mt32_rs::rom::Family| {
+        let want = if family == mt32_rs::rom::Family::Cm32l {
+            "pcm_cm32l"
+        } else {
+            "pcm_mt32"
+        };
+        images
+            .iter()
+            .find(|(info, _)| info.short_name == want)
+            .map(|(_, data)| data.clone())
+            .expect(want)
+    };
+    let mut checked = 0;
+    for (info, control) in &images {
+        let Some(family) = info.family else { continue };
+        let pcm = pcm_for(family);
+        let mut oracle = Oracle::open(control, &pcm).expect(info.short_name);
+        let mut ours = mt32_rs::engine::Engine::open(control, &pcm).expect(info.short_name);
+        let rate = mt32_rs::SAMPLE_RATE as usize;
+        let mut at = 0usize;
+        let play = |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, msg: u32| {
+            oracle.play_msg(msg);
+            ours.play_msg(msg);
+        };
+        for (note, velocity) in [
+            (0x5Bu32, 0x20u32),
+            (0x37, 0x13),
+            (0x15, 0x4C),
+            (0x47, 0x38),
+            (0x16, 0x46),
+            (0x2B, 0x0C),
+            (0x3F, 0x3F),
+        ] {
+            play(&mut oracle, &mut ours, 0x94 | note << 8 | velocity << 16);
+        }
+        let chord = format!("{}: the chord", info.short_name);
+        assert_frames_match(&mut oracle, &mut ours, rate / 10, &mut at, &chord);
+        for (key, velocity) in [
+            (0x43u32, 0x6Fu32),
+            (0x59, 0x39),
+            (0x4F, 0x7F),
+            (0x4B, 0x68),
+            (0x52, 0x2A),
+        ] {
+            play(&mut oracle, &mut ours, 0x99 | key << 8 | velocity << 16);
+        }
+        let drums = format!("{}: the drums stealing", info.short_name);
+        assert_frames_match(&mut oracle, &mut ours, 2 * rate, &mut at, &drums);
+        checked += 1;
+        println!("  {:<18} {at} frames identical", info.short_name);
+    }
+    assert!(checked > 0, "no control ROMs to check");
+}
+
+/// A memory timbre rewritten under a drum that plays it. The reference
+/// refreshes the touched timbres by the region's own numbering (0 to 63)
+/// where the parts expect absolute numbers, so no drum cache is dirtied:
+/// the drum's next strike keeps the structure it cached before -- which
+/// partials play, PCM or synth -- while the envelopes read the new
+/// timbre live. Rebuilding the cache instead sounds the new timbre whole.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_drum_keeps_its_cache_through_a_memory_timbre_write() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+    let play = |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, msg: u32| {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    };
+    let write =
+        |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, addr: u32, data: &[u8]| {
+            let msg = mt32_rs::sysex::dt1(addr, data);
+            oracle.play_sysex(&msg);
+            ours.play_sysex(&msg);
+        };
+    // Two timbres to swap in, read from the banks both engines share: the
+    // rhythm bank's second (a drum) and group A's first (the piano).
+    let drum: Vec<u8> = ours.memory().bank_timbre(193).to_vec();
+    let piano: Vec<u8> = ours.memory().bank_timbre(0).to_vec();
+
+    // Memory timbre 6 (M06) holds the drum; the rhythm key C2 plays it.
+    write(&mut oracle, &mut ours, 0x08_0A00, &drum);
+    write(&mut oracle, &mut ours, 0x03_0140, &[5]);
+    play(&mut oracle, &mut ours, 0x007F_2499);
+    assert_frames_match(&mut oracle, &mut ours, rate / 2, &mut at, "the drum");
+
+    // The piano written over M06, and the key struck again.
+    write(&mut oracle, &mut ours, 0x08_0A00, &piano);
+    play(&mut oracle, &mut ours, 0x007F_2499);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        rate,
+        &mut at,
+        "the drum struck over a rewritten timbre",
+    );
+
+    assert_eq!(ours.rendered_sample_count(), at as u32);
+    println!("  {at} frames identical through the timbre rewrite");
+}
+
+/// A patch temp or timbre temp write refreshes only the parts it touched,
+/// as the reference does. A refresh dirties a part's caches, so
+/// refreshing every part would rebuild the stale drum cache a memory
+/// timbre write leaves behind (see the test above) and sound the new
+/// timbre on the drum's next strike.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_part_write_refreshes_only_the_parts_it_touches() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+    let play = |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, msg: u32| {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    };
+    let write =
+        |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, addr: u32, data: &[u8]| {
+            let msg = mt32_rs::sysex::dt1(addr, data);
+            oracle.play_sysex(&msg);
+            ours.play_sysex(&msg);
+        };
+    let drum: Vec<u8> = ours.memory().bank_timbre(193).to_vec();
+    let piano: Vec<u8> = ours.memory().bank_timbre(0).to_vec();
+
+    // The drum on M06 under rhythm key C2, struck, then M06 rewritten:
+    // the drum's cache is left stale.
+    write(&mut oracle, &mut ours, 0x08_0A00, &drum);
+    write(&mut oracle, &mut ours, 0x03_0140, &[5]);
+    play(&mut oracle, &mut ours, 0x007F_2499);
+    assert_frames_match(&mut oracle, &mut ours, rate / 2, &mut at, "the drum");
+    write(&mut oracle, &mut ours, 0x08_0A00, &piano);
+
+    // Part 1 chooses a timbre, and part 2's timbre temp is rewritten:
+    // neither write touches the rhythm part, so its cache stays stale.
+    write(&mut oracle, &mut ours, 0x03_0000, &[1, 0x10]);
+    write(&mut oracle, &mut ours, 0x04_0176, &piano);
+    play(&mut oracle, &mut ours, 0x007F_2499);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        rate,
+        &mut at,
+        "the drum struck after writes to other parts",
+    );
+
+    // An empty write at the rhythm part's entry touches nothing either.
+    write(&mut oracle, &mut ours, 0x03_0100, &[]);
+    play(&mut oracle, &mut ours, 0x007F_2499);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        rate,
+        &mut at,
+        "the drum struck after an empty write",
+    );
+
+    assert_eq!(ours.rendered_sample_count(), at as u32);
+    println!("  {at} frames identical through the part writes");
+}
+
 extern "C" {
     fn mt32_oracle_reverb_new(mode: c_int, mt32_compatible: c_int) -> *mut std::ffi::c_void;
     fn mt32_oracle_reverb_free(model: *mut std::ffi::c_void);

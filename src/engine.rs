@@ -393,21 +393,32 @@ impl Engine {
                 }
             }
             Some(Queued::Sysex(_)) => {
-                let Some(Queued::Sysex(frame)) = self.queue.pop_front() else {
+                // Played from the head and only then dropped, as the
+                // reference's queue does: a reset it carries still sees
+                // the queue holding something.
+                let Some(Queued::Sysex(frame)) = self.queue.front_mut() else {
                     unreachable!("the head was just a SysEx");
                 };
+                let frame = std::mem::take(frame);
                 self.process_sysex(&frame);
+                self.queue.pop_front();
             }
         }
     }
 
     fn process_sysex(&mut self, message: &[u8]) {
+        // Silencing reads the timbre the voices were playing; keep the
+        // temps as they stood.
+        let mut timbre_temps_before = [[0u8; crate::memory::TIMBRE]; RHYTHM_PART];
+        for (part, temp) in timbre_temps_before.iter_mut().enumerate() {
+            temp.copy_from_slice(self.memory.timbre_temp(part));
+        }
         let outcome = sysex::play(&mut self.memory, message);
         match outcome {
             sysex::Outcome::Written(touched) => {
                 self.display.midi_message_played(self.rendered_sample_count);
                 for touch in touched {
-                    self.apply_touch(touch);
+                    self.apply_touch(touch, &timbre_temps_before);
                 }
             }
             sysex::Outcome::DisplayControl(bytes) => {
@@ -431,13 +442,13 @@ impl Engine {
         }
     }
 
-    fn apply_touch(&mut self, touch: Touched) {
+    fn apply_touch(&mut self, touch: Touched, timbre_temps_before: &[[u8; crate::memory::TIMBRE]]) {
         match touch {
             Touched::Ram {
                 region,
                 offset,
                 len,
-            } => self.refresh_after_write(region, offset, len),
+            } => self.refresh_after_write(region, offset, len, timbre_temps_before),
             Touched::Display { offset, data } => {
                 let len = data.len().min(crate::display::LCD_TEXT_SIZE);
                 self.display.custom_message(&data[..len], offset);
@@ -449,9 +460,17 @@ impl Engine {
     /// The refreshes a region write runs. The system area follows the
     /// firmware's offset windows exactly -- rebuilding the channel table
     /// silences the touched parts, so it must not run for a write that
-    /// never reached those bytes. The other regions refresh coarsely,
-    /// which over-refreshes but is idempotent.
-    fn refresh_after_write(&mut self, region: crate::memory::Region, offset: usize, len: usize) {
+    /// never reached those bytes. The part regions refresh exactly the
+    /// parts the write touched, as the reference does: a refresh dirties
+    /// the part's caches, and a cache the reference leaves stale (a drum
+    /// after a memory timbre write) must stay stale here too.
+    fn refresh_after_write(
+        &mut self,
+        region: crate::memory::Region,
+        offset: usize,
+        len: usize,
+        timbre_temps_before: &[[u8; crate::memory::TIMBRE]],
+    ) {
         use crate::memory::Region;
         match region {
             Region::System => {
@@ -475,7 +494,17 @@ impl Engine {
                 }
             }
             Region::PatchTemp => {
-                for part in 0..PART_COUNT {
+                // The rest of the reference's resetTimbre, whose timbre
+                // copy the memory model has already made.
+                for part in crate::memory::timbre_resetting_parts(offset, len) {
+                    let reloaded = self.memory.timbre_temp(part).to_vec();
+                    self.memory
+                        .timbre_temp_mut(part)
+                        .copy_from_slice(&timbre_temps_before[part]);
+                    self.silence_for_timbre_reset(part);
+                    self.memory.timbre_temp_mut(part).copy_from_slice(&reloaded);
+                }
+                for part in touched_entries(offset, len, crate::memory::PATCH_TEMP, PART_COUNT) {
                     if part == RHYTHM_PART {
                         let count = usize::from(self.layout.rhythm_settings_count);
                         self.parts[part].refresh_rhythm(&self.memory, count);
@@ -489,13 +518,19 @@ impl Engine {
                 self.parts[RHYTHM_PART].refresh_rhythm(&self.memory, count);
             }
             Region::TimbreTemp => {
-                for part in 0..RHYTHM_PART {
+                for part in touched_entries(offset, len, crate::memory::TIMBRE, RHYTHM_PART) {
                     self.parts[part].refresh(&self.memory);
                 }
             }
             Region::Timbres => {
-                for part in 0..PART_COUNT {
-                    for timbre in 128..192 {
+                // As the reference's MR_Timbres: it refreshes the touched
+                // entries by the region's own numbering, 0 to 63, where
+                // Part::refreshTimbre expects absolute timbre numbers
+                // (bank M is 128 to 191). Munt's indexing slip, kept for
+                // parity: no drum cache is dirtied, and a melodic part only
+                // when its patch names group A timbre n.
+                for timbre in touched_entries(offset, len, crate::memory::PADDED_TIMBRE, 64) {
+                    for part in 0..RHYTHM_PART {
                         self.parts[part].refresh_timbre(&self.memory, timbre);
                     }
                 }
@@ -531,9 +566,13 @@ impl Engine {
                 self.parts[part].refresh(&self.memory);
             }
         }
-        // The reference re-evaluates its gate here: only a ringing
-        // reverb store keeps the machinery running.
-        self.activated = self.reverb.as_ref().is_some_and(Reverb::is_active);
+        // The reference re-evaluates its gate here (Synth::isActive):
+        // with every voice gone, only a non-empty MIDI queue -- which a
+        // reset arriving through it still heads -- or a ringing reverb
+        // store keeps the machinery running. It never switches it on.
+        if self.queue.is_empty() && !self.reverb.as_ref().is_some_and(Reverb::is_active) {
+            self.activated = false;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -641,6 +680,7 @@ impl Engine {
             let live = self.live_values(part, drum);
             let args = StartArgs {
                 cache: &cache[slot],
+                param: PartialParam(self.memory.partial_param(cache[slot].param_source)),
                 pan_setting,
                 key,
                 velocity,
@@ -739,6 +779,11 @@ impl Engine {
         let hold = self.parts[part].hold_pedal();
         let poly_ids: Vec<usize> = self.parts[part].active_polys().to_vec();
         for poly_id in poly_ids {
+            // The reference's Part::allNotesOff skips polys that cannot
+            // sustain; they die away on their own.
+            if !self.polys[poly_id].can_sustain() {
+                continue;
+            }
             match self.polys[poly_id].note_off(hold) {
                 NoteOffOutcome::NowHeld(change) => {
                     if let Some(sounding) = self.parts[part].poly_state_changed(change) {
@@ -758,6 +803,18 @@ impl Engine {
         }
     }
 
+    /// The reference's Part::resetTimbre less its timbre copy: the pedal
+    /// lets go and every voice of the part starts its decay. A program
+    /// change runs it, and so does a patch temp write reaching the
+    /// part's timbre group, number or key shift. The reference silences
+    /// before it copies the new timbre in, and a voice reads its
+    /// parameters live, so the decay runs on the timbre the voice was
+    /// playing: the part's timbre temp must still hold that one here.
+    fn silence_for_timbre_reset(&mut self, part: usize) {
+        self.parts[part].set_hold_pedal(false);
+        self.all_sound_off(part);
+    }
+
     fn set_program(&mut self, part: usize, patch_num: usize) {
         if part == RHYTHM_PART {
             return;
@@ -766,8 +823,7 @@ impl Engine {
         self.memory.patch_temp_mut(part)[..8].copy_from_slice(&new_patch);
         // resetTimbre: the pedal lets go, everything stops, and the bank
         // timbre is copied into the temp.
-        self.parts[part].set_hold_pedal(false);
-        self.all_sound_off(part);
+        self.silence_for_timbre_reset(part);
         let abs = self.parts[part].abs_timbre_num(&self.memory);
         let timbre: Vec<u8> = self.memory.bank_timbre(abs).to_vec();
         self.memory.timbre_temp_mut(part).copy_from_slice(&timbre);
@@ -988,8 +1044,12 @@ impl Engine {
             if assign & 1 != 0 {
                 return false;
             }
+            // The target part and every part of lower priority. The
+            // rhythm part has the highest, so for a drum that is every
+            // part, rhythm last (the reference maps its 8 to -1).
+            let min_part = if part == RHYTHM_PART { -1 } else { part as i32 };
             loop {
-                if !self.abort_where_reserve_exceeded(part as i32, |e, p| {
+                if !self.abort_where_reserve_exceeded(min_part, |e, p| {
                     e.abort_first_poly_prefer_held(p)
                 }) {
                     break;
@@ -1176,7 +1236,8 @@ impl Engine {
 
     /// One master partial's whole chunk, driving its slave if it has one:
     /// the reference's loop, deaths deferred to the end of the chunk where
-    /// their cascades cannot change what the loop reads.
+    /// their cascades cannot change what the loop reads. A dead slave
+    /// leaves the loop at once all the same, as the reference unpairs it.
     fn render_partial_chunk(&mut self, master: usize, left: &mut [i16], right: &mut [i16]) {
         self.partials[master].already_outputed = true;
         let part = self.partials[master].owner_part().unwrap_or(0);
@@ -1186,7 +1247,13 @@ impl Engine {
 
         for n in 0..left.len() {
             let live = self.live_values(part, drum);
-            let slave = self.partials[master].pair();
+            // The reference unpairs a dead slave at once
+            // (Partial::deactivate), so its envelopes stop here.
+            let slave = if slave_died {
+                None
+            } else {
+                self.partials[master].pair()
+            };
             if !self.partials[master].tva_playing()
                 || !self.partials[master].la32.is_active(Pair::Master)
             {
@@ -1265,6 +1332,22 @@ impl Engine {
             self.deactivate_partial(master);
         }
     }
+}
+
+/// The entries of `entry_size` bytes a write of `len` bytes at region
+/// offset `offset` touched, capped at `entries`: the reference's
+/// firstTouched..=lastTouched. A zero-length write at an entry's start
+/// touches nothing; at offset 0 the reference's unsigned arithmetic runs
+/// past the region, and entry 0 is taken here.
+fn touched_entries(
+    offset: usize,
+    len: usize,
+    entry_size: usize,
+    entries: usize,
+) -> std::ops::RangeInclusive<usize> {
+    let first = offset / entry_size;
+    let last = (offset as isize + len as isize - 1) / entry_size as isize;
+    first..=(last as usize).min(entries - 1)
 }
 
 /// Two distinct partials borrowed at once, by index.
