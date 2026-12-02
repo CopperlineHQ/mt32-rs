@@ -521,8 +521,17 @@ impl Engine {
                 }
             }
             Region::Timbres => {
-                for part in 0..PART_COUNT {
-                    for timbre in 128..192 {
+                // As the reference's MR_Timbres: it refreshes the touched
+                // entries by the region's own numbering, 0 to 63, where
+                // Part::refreshTimbre expects absolute timbre numbers
+                // (bank M is 128 to 191). Munt's indexing slip, kept for
+                // parity: no drum cache is dirtied, and a melodic part only
+                // when its patch names group A timbre n.
+                let first = offset / crate::memory::PADDED_TIMBRE;
+                let last =
+                    (offset as isize + len as isize - 1) / crate::memory::PADDED_TIMBRE as isize;
+                for timbre in first..=last.max(first as isize) as usize {
+                    for part in 0..RHYTHM_PART {
                         self.parts[part].refresh_timbre(&self.memory, timbre);
                     }
                 }
@@ -672,6 +681,7 @@ impl Engine {
             let live = self.live_values(part, drum);
             let args = StartArgs {
                 cache: &cache[slot],
+                param: PartialParam(self.memory.partial_param(cache[slot].param_source)),
                 pan_setting,
                 key,
                 velocity,

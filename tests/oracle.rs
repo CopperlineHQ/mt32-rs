@@ -1418,6 +1418,58 @@ fn drums_steal_voices_as_each_generation_does() {
     assert!(checked > 0, "no control ROMs to check");
 }
 
+/// A memory timbre rewritten under a drum that plays it. The reference
+/// refreshes the touched timbres by the region's own numbering (0 to 63)
+/// where the parts expect absolute numbers, so no drum cache is dirtied:
+/// the drum's next strike keeps the structure it cached before -- which
+/// partials play, PCM or synth -- while the envelopes read the new
+/// timbre live. Rebuilding the cache instead sounds the new timbre whole.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn a_drum_keeps_its_cache_through_a_memory_timbre_write() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+    let play = |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, msg: u32| {
+        oracle.play_msg(msg);
+        ours.play_msg(msg);
+    };
+    let write =
+        |oracle: &mut Oracle, ours: &mut mt32_rs::engine::Engine, addr: u32, data: &[u8]| {
+            let msg = mt32_rs::sysex::dt1(addr, data);
+            oracle.play_sysex(&msg);
+            ours.play_sysex(&msg);
+        };
+    // Two timbres to swap in, read from the banks both engines share: the
+    // rhythm bank's second (a drum) and group A's first (the piano).
+    let drum: Vec<u8> = ours.memory().bank_timbre(193).to_vec();
+    let piano: Vec<u8> = ours.memory().bank_timbre(0).to_vec();
+
+    // Memory timbre 6 (M06) holds the drum; the rhythm key C2 plays it.
+    write(&mut oracle, &mut ours, 0x08_0A00, &drum);
+    write(&mut oracle, &mut ours, 0x03_0140, &[5]);
+    play(&mut oracle, &mut ours, 0x007F_2499);
+    assert_frames_match(&mut oracle, &mut ours, rate / 2, &mut at, "the drum");
+
+    // The piano written over M06, and the key struck again.
+    write(&mut oracle, &mut ours, 0x08_0A00, &piano);
+    play(&mut oracle, &mut ours, 0x007F_2499);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        rate,
+        &mut at,
+        "the drum struck over a rewritten timbre",
+    );
+
+    assert_eq!(ours.rendered_sample_count(), at as u32);
+    println!("  {at} frames identical through the timbre rewrite");
+}
+
 extern "C" {
     fn mt32_oracle_reverb_new(mode: c_int, mt32_compatible: c_int) -> *mut std::ffi::c_void;
     fn mt32_oracle_reverb_free(model: *mut std::ffi::c_void);
