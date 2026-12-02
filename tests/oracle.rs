@@ -1161,6 +1161,37 @@ fn a_ring_slave_that_dies_mid_chunk_stops_at_once() {
     println!("  {at} frames identical past the slave's death");
 }
 
+/// All Notes Off on the rhythm channel while a tom rings: the firmware
+/// only releases notes that can sustain, and the preset tom cannot, so it
+/// keeps its own decay instead of dropping into release.
+#[test]
+#[ignore = "needs a ROM pair in MT32_RS_ROMS"]
+fn all_notes_off_leaves_a_preset_drum_ringing() {
+    let Some((control, pcm)) = rom_pair() else {
+        panic!("MT32_RS_ROMS is not set or the pair is unreadable");
+    };
+    let mut oracle = Oracle::open(&control, &pcm).expect("the reference engine opens");
+    let mut ours = mt32_rs::engine::Engine::open(&control, &pcm).expect("the engine opens");
+    let rate = mt32_rs::SAMPLE_RATE as usize;
+    let mut at = 0usize;
+
+    // A low tom, full velocity, on the rhythm channel.
+    oracle.play_msg(0x007F_2999);
+    ours.play_msg(0x007F_2999);
+    assert_frames_match(&mut oracle, &mut ours, rate / 2, &mut at, "the tom struck");
+
+    oracle.play_msg(0x0000_7BB9);
+    ours.play_msg(0x0000_7BB9);
+    assert_frames_match(
+        &mut oracle,
+        &mut ours,
+        2 * rate,
+        &mut at,
+        "the tom through All Notes Off",
+    );
+    println!("  {at} frames identical through All Notes Off");
+}
+
 extern "C" {
     fn mt32_oracle_reverb_new(mode: c_int, mt32_compatible: c_int) -> *mut std::ffi::c_void;
     fn mt32_oracle_reverb_free(model: *mut std::ffi::c_void);

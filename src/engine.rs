@@ -739,6 +739,11 @@ impl Engine {
         let hold = self.parts[part].hold_pedal();
         let poly_ids: Vec<usize> = self.parts[part].active_polys().to_vec();
         for poly_id in poly_ids {
+            // The reference's Part::allNotesOff skips polys that cannot
+            // sustain; they die away on their own.
+            if !self.polys[poly_id].can_sustain() {
+                continue;
+            }
             match self.polys[poly_id].note_off(hold) {
                 NoteOffOutcome::NowHeld(change) => {
                     if let Some(sounding) = self.parts[part].poly_state_changed(change) {
